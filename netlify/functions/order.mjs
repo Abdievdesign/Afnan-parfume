@@ -3,9 +3,16 @@
 // Barcha kalitlar faqat Netlify muhit o'zgaruvchilaridan olinadi:
 //   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, SUPABASE_URL, SUPABASE_SECRET_KEY
 // Supabase'ga yozib bo'lmasa ham Telegram xabari yuboriladi, xato faqat logga yoziladi.
+//
+// Narxlar brauzerdan emas, serverdan olinadi:
+//  • Supabase'dagi «mahsulotlar» jadvalidan (admin panel /admin) — nomi bo'yicha. Mahsulot topilmasa
+//    yoki «Tugadi» bo'lsa, buyurtma rad etiladi.
+//  • Baza javob bermasa — buyurtma baribir Telegram'ga ketadi, xabarga ogohlantirish qatori qo'shiladi.
+//  • Supabase sozlanmagan yoki «mahsulotlar» jadvali hali yaratilmagan bo'lsa — quyidagi CATALOG ishlatiladi.
 
-// Narxlar serverda ham saqlanadi, shunda brauzerdan soxta narx yuborib bo'lmaydi.
-// index.html dagi "products" ro'yxati o'zgarsa, bu ro'yxatni ham xuddi shu tartibda yangilang.
+import { supabaseConfig, listProducts } from '../lib/mahsulotlar.mjs';
+
+// Zaxira narxlar (baza bo'lmaganda). index.html dagi "products" ro'yxati bilan bir xil tartibda.
 const CATALOG = [
   { name: 'Dr. Rashel Penka', price: 35000 },
   { name: 'Trichup qora xina', price: 15000 },
@@ -13,7 +20,8 @@ const CATALOG = [
   { name: 'Trichup Shampoo', price: 34000 },
 ];
 
-const LIMITS = { name: 60, phone: 20, comment: 500, body: 5000, items: 20, qty: 99 };
+const LIMITS = { name: 60, phone: 20, comment: 500, body: 5000, items: 20, qty: 99, itemName: 120, price: 100000000 };
+const UNCHECKED_NOTE = '⚠️ Narxlar tekshirilmadi (baza javob bermadi)';
 const MIN_FILL_MS = 2000;            // formani 2 soniyadan tez to'ldirish — bot belgisi
 const RATE_WINDOW_MS = 10 * 60 * 1000;
 const RATE_MAX = 5;                  // bir IP dan 10 daqiqada 5 tagacha buyurtma
@@ -24,18 +32,6 @@ const json = (status, data) => new Response(JSON.stringify(data), {
 });
 const fmt = n => n.toLocaleString('ru-RU').replace(/\s/g, ' ') + ' so‘m';
 const clean = v => (typeof v === 'string' ? v.replace(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '').trim() : '');
-
-// Muhit o'zgaruvchilaridagi tez-tez uchraydigan xatolarni tuzatadi:
-// bo'sh joy, qo'shtirnoq, oxiridagi "/" yoki "/rest/v1".
-function supabaseConfig() {
-  const strip = v => (v || '').trim().replace(/^["']|["']$/g, '').trim();
-  const url = strip(process.env.SUPABASE_URL).replace(/\/+$/, '').replace(/\/rest\/v1$/, '');
-  const key = strip(process.env.SUPABASE_SECRET_KEY);
-  const headers = { apikey: key, 'Content-Type': 'application/json' };
-  // Eski JWT ko'rinishidagi kalitlar Authorization sarlavhasini ham talab qiladi; yangi sb_secret_ kalitlar — yo'q.
-  if (key && !key.startsWith('sb_')) headers.Authorization = `Bearer ${key}`;
-  return { url, key, headers };
-}
 
 // Kalit turini aniqlaydi (kalitning o'zini oshkor qilmasdan).
 function keyKind(key) {
@@ -85,11 +81,30 @@ async function checkSupabase() {
     res.supabase_status = r.status;
     if (r.ok) res.natija = 'Hammasi joyida: jadval topildi, kalit ishlayapti.';
     else res.natija = 'Supabase xato qaytardi', res.supabase_javobi = body.slice(0, 400);
+    const m = await fetch(`${url}/rest/v1/mahsulotlar?select=id&limit=1`, { headers, signal: AbortSignal.timeout(5000) });
+    res.mahsulotlar_jadvali = m.ok ? 'topildi' : `topilmadi (${m.status}) — supabase/mahsulotlar.sql ni SQL Editor'da ishga tushiring`;
   } catch (e) {
     res.natija = 'Supabase manziliga ulanib bo‘lmadi — SUPABASE_URL noto‘g‘ri.';
     res.xato = String(e?.cause?.code || e?.message || e).slice(0, 200);
   }
   return res;
+}
+
+// Narxlar manbasi: { mode: 'db', map } | { mode: 'static' } | { mode: 'unchecked' }
+async function priceSource() {
+  if (!supabaseConfig().ok) return { mode: 'static' };
+  try {
+    const rows = await listProducts('nomi,narx,mavjud');
+    if (!rows.length) return { mode: 'static' };               // jadval bo'sh — sayt ham zaxira ro'yxatni ko'rsatadi
+    return { mode: 'db', map: new Map(rows.map(r => [r.nomi, r])) };
+  } catch (e) {
+    if (e.status === 404) {                                     // jadval hali yaratilmagan
+      console.error('«mahsulotlar» jadvali topilmadi — zaxira narxlar ishlatiladi');
+      return { mode: 'static' };
+    }
+    console.error('Narxlarni bazadan olib bo‘lmadi', e);
+    return { mode: 'unchecked' };
+  }
 }
 
 function rateLimited(ip) {
@@ -137,13 +152,31 @@ export default async (req, context) => {
   if (!Array.isArray(data.items) || !data.items.length || data.items.length > LIMITS.items)
     return json(400, { ok: false, error: 'Savat bo‘sh.' });
 
+  const source = await priceSource();
   const lines = [];
   const mahsulotlar = [];
   let total = 0;
   for (const it of data.items) {
-    const p = CATALOG[it?.i];
     const q = Number(it?.q);
-    if (!p || !Number.isInteger(q) || q < 1 || q > LIMITS.qty) return json(400, { ok: false, error: 'Savatda xato bor.' });
+    if (!Number.isInteger(q) || q < 1 || q > LIMITS.qty) return json(400, { ok: false, error: 'Savatda xato bor.' });
+    // Eski sahifalar faqat tartib raqamini ({ i }) yuboradi
+    const nomi = clean(it?.nomi) || CATALOG[it?.i]?.name || '';
+    if (!nomi || nomi.length > LIMITS.itemName) return json(400, { ok: false, error: 'Savatda xato bor.' });
+
+    let p;
+    if (source.mode === 'db') {
+      const row = source.map.get(nomi);
+      if (!row) return json(400, { ok: false, error: `«${nomi}» katalogda topilmadi. Sahifani yangilab, savatni qayta to‘plang.` });
+      if (!row.mavjud) return json(400, { ok: false, error: `«${nomi}» hozircha tugagan. Uni savatdan olib tashlang.` });
+      p = { name: row.nomi, price: row.narx };
+    } else {
+      p = CATALOG.find(c => c.name === nomi);
+      if (!p && source.mode === 'unchecked') {
+        const price = Number(it?.narx);
+        if (Number.isInteger(price) && price > 0 && price <= LIMITS.price) p = { name: nomi, price };
+      }
+      if (!p) return json(400, { ok: false, error: 'Savatda xato bor.' });
+    }
     total += p.price * q;
     mahsulotlar.push({ nomi: p.name, soni: q, narxi: p.price, summa: p.price * q });
     lines.push(`• ${p.name} — ${q} dona × ${fmt(p.price)} = ${fmt(p.price * q)}`);
@@ -161,6 +194,7 @@ export default async (req, context) => {
     `👤 Ism: ${name}`,
     `📞 Telefon: ${phone}`,
     `📝 Manzil / izoh: ${comment || '—'}`,
+    ...(source.mode === 'unchecked' ? ['', UNCHECKED_NOTE] : []),
   ].join('\n');
 
   try {
